@@ -1,7 +1,8 @@
 #pragma once
-#include <mutex>
 #include <iostream>
 #include <string>
+#include <mutex>
+#include <thread>
 #include <ctime>
 #include <memory>
 #include <unordered_map>
@@ -21,6 +22,8 @@
 #include <fcntl.h>
 #include <cstdlib>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <pthread.h>
 // 日志等级
 #define INFO 0
 #define DEBUG 1
@@ -34,6 +37,16 @@
 // 缓冲区大小
 #define SIZE 1024
 #define TIMTSIZE 512
+// Buffer缓冲区初始的大小
+#define BUFFER_DEFAULT_SIZE 1024
+// 大于0即可
+#define EPOLL_CREATE_EFFICTIVE_FLAG 64
+// epoll_wait接口就绪返回的事件个数最大值
+#define MAX_STRUCT_EPOLL_EVENT_SIZE 1024
+// 默认的就绪队列最大值
+#define DEFAULT_BACKQUEUE_MAX 8
+// 默认的socket描述符
+#define DEFAULTSOCKFD -1
 struct LogData
 {
     std::string _loglevel;    // 日志等级
@@ -187,8 +200,6 @@ Log lg;
         lg.IsOpenFiltration(false); \
     } while (0)
 
-
-#define BUFFER_DEFAULT_SIZE 1024
 class Buffer
 {
 private:
@@ -357,9 +368,6 @@ public:
         _writer_idx = 0;
     }
 };
-
-static const int defaultBackQue = 8;
-static const int defaultFd = -1;
 // 封装的Tcp_Socket--可考虑使用模板方法模式封装udp_socket
 class Socket
 {
@@ -367,7 +375,7 @@ private:
     int _sockfd;
 
 public:
-    Socket(int sockfd = defaultFd) : _sockfd(sockfd)
+    Socket(int sockfd = DEFAULTSOCKFD) : _sockfd(sockfd)
     {
     }
     ~Socket()
@@ -400,7 +408,7 @@ public:
         LOG(DEBUG, "bind sockfd success!\n");
         return true;
     }
-    bool ListenSocket(int backqueue = defaultBackQue)
+    bool ListenSocket(int backqueue = DEFAULT_BACKQUEUE_MAX)
     {
         if (::listen(_sockfd, backqueue) < 0)
         {
@@ -540,8 +548,7 @@ public:
         return _sockfd;
     }
 };
-class Epoller;
-#define DEFAULT_FD -1
+class EventLoop;
 // 事件处理方法的类型
 using EventCallBack = std::function<void()>;
 class Channel
@@ -553,7 +560,7 @@ private:
     // 触发的事件集合
     uint32_t _revents;
     // epoller指针
-    Epoller* _poller;
+    EventLoop *_eventloop;
     /*处理各类事件的回调函数*/
     // 读事件处理
     EventCallBack _read_handler;
@@ -567,12 +574,22 @@ private:
     EventCallBack _event_handler;
 
 public:
-    Channel(Epoller* epoll,int sockfd = DEFAULT_FD) : _sockfd(sockfd), _poller(epoll), _events(0), _revents(0)
+    Channel(EventLoop *eventloop, int sockfd = DEFAULTSOCKFD)
+        : _sockfd(sockfd),
+          _eventloop(eventloop),
+          _events(0),
+          _revents(0)
     {
     }
     ~Channel()
     {
     }
+    // 从内核中移除fd关心
+    void Remove();
+    // 修改事件关心
+    void Modify();
+    // 判断当前Channel是否有效
+    bool IsEffective();
     int SockFd()
     {
         return _sockfd;
@@ -596,16 +613,14 @@ public:
     {
         _revents = revents;
     }
-    void Remove();
-    void Modify();
     // 设置对描述符的读事件监控
-    void SetReadEventMonitoring()
+    void EnableReadEventMonitoring()
     {
         _events |= EPOLLIN;
         Modify();
     }
     // 设置对描述符的写事件监控
-    void SetWriteEventMonitoring()
+    void EnableWriteEventMonitoring()
     {
         _events |= EPOLLOUT;
         Modify();
@@ -613,13 +628,13 @@ public:
     // 禁用描述符读事件监控
     void DisableReadEventMonitoring()
     {
-        _events &= ~(EPOLLIN);
+        _events &= (~EPOLLIN);
         Modify();
     }
     // 禁用描述符写事件监控
     void DisableWriteEventMonitoring()
     {
-        _events &= ~(EPOLLOUT);
+        _events &= (~EPOLLOUT);
         // 修改进epoll内核
         Modify();
     }
@@ -666,44 +681,49 @@ public:
     // 如果触发了事件，Channel只会调用这个函数
     void HandleEvents()
     {
-        if ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI))
+        LOG(DEBUG, "start HandleEvents()!\n");
+        if (IsEffective() && ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)))
         {
-            // 读事件就绪
-            if (_read_handler)
-                _read_handler();
-            // 不管有没有事件触发，只要_event_handler不为空就执行
-            if (_event_handler)
-                _event_handler();
-        }
-        if (_revents & EPOLLOUT)
-        {
-            // 写事件就绪
-            if (_write_handler)
-                _write_handler();
             // 不管有没有事件触发，只要_event_handler不为空就执行,用于刷新事件活跃度;
             if (_event_handler)
                 _event_handler();
+            // 读事件就绪
+            if (_read_handler)
+            {
+                LOG(DEBUG, "读事件就绪!\n");
+                _read_handler();
+            }
         }
-        else if (_revents & EPOLLERR)
+        if (IsEffective() && (_revents & EPOLLOUT))
+        {
+            if (_event_handler)
+                _event_handler();
+            // 写事件就绪
+            if (_write_handler)
+            {
+                LOG(DEBUG, "写事件就绪!\n");
+                _write_handler();
+            }
+        }
+        else if ((IsEffective()) && _revents & EPOLLERR && _exception_handler)
         {
             // 异常事件
-            if (_exception_handler)
-                _exception_handler();
+            LOG(DEBUG, "异常事件触发!\n");
+            _exception_handler();
         }
-        else if (_revents & EPOLLHUP)
+        else if ((IsEffective()) && (_revents & EPOLLHUP) && _close_handler)
         {
             // 挂断事件
-            if (_close_handler)
-                _close_handler();
+            LOG(DEBUG, "连接挂断!\n");
+            _close_handler();
         }
         else
-        { /*QAQ*/
+        {
+            /*QAQ---不知道该写啥*/
         }
+        LOG(DEBUG, "HandleEvents() done!\n");
     }
 };
-#define EPOLL_CREATE_FLAG_IGNORE 64
-#define MAX_STRUCT_EPOLL_EVENT_SIZE 1024
-
 class Epoller
 {
 private:
@@ -717,21 +737,22 @@ private:
         struct epoll_event ev;
         ev.data.fd = channel->SockFd();
         ev.events = channel->Events();
-        int res = (op == EPOLL_CTL_DEL ? ::epoll_ctl(_evfd, op, channel->SockFd(), nullptr)
+        int res = (op == EPOLL_CTL_DEL ? (::epoll_ctl(_evfd, op, channel->SockFd(), nullptr))
                                        : (::epoll_ctl(_evfd, op, channel->SockFd(), &ev)));
         if (res < 0)
         {
             LOG(ERROR, "epoll oper fd events failed!,error = %s\n", strerror(errno));
             return false;
         }
-        LOG(DEBUG, "epoll oper fd events success!\n");
+        if (res == 0)
+            LOG(DEBUG, "epoll oper fd events success!,fd = %d\n", channel->SockFd());
         return true;
     }
 
 public:
     Epoller()
     {
-        _evfd = ::epoll_create(EPOLL_CREATE_FLAG_IGNORE);
+        _evfd = ::epoll_create(EPOLL_CREATE_EFFICTIVE_FLAG);
         if (_evfd < 0)
         {
             LOG(FATAL, "epoll_create error!,error = %s\n", strerror(errno));
@@ -742,39 +763,47 @@ public:
     ~Epoller()
     {
     }
-    // 新增事件监控
-    bool AddToEventsMonitoring(Channel *channel)
+    bool IsExists(int fd)
     {
-        if (!_Modify(channel, EPOLL_CTL_ADD))
-            abort();
-        _finder.insert(std::make_pair(channel->SockFd(), channel));
-        return true;
+        auto pos = _finder.find(fd);
+        if (pos != _finder.end())
+            return true;
+        return false;
     }
-    // 修改事件监控
+    // 修改或者新增事件监控
     bool ModifyToEventsMonitoring(Channel *channel)
     {
-        auto pos = _finder.find(channel->SockFd());
-        if (pos != _finder.end())
+        bool ret = IsExists(channel->SockFd());
+        if (ret == true)
+        {
             return _Modify(channel, EPOLL_CTL_MOD);
-        return AddToEventsMonitoring(channel);
+        }
+        else
+        {
+            _finder.insert(std::make_pair(channel->SockFd(), channel));
+            return _Modify(channel, EPOLL_CTL_ADD);
+        }
     }
     // 删除事件监控
     bool DeleteToEventsMonitoring(Channel *channel)
     {
-        auto pos = _finder.find(channel->SockFd());
-        if (pos != _finder.end())
+        bool ret = IsExists(channel->SockFd());
+        if (ret == true)
         {
+            LOG(DEBUG, "DeleteToEventsMonitoring: %d\n", channel->SockFd());
             _Modify(channel, EPOLL_CTL_DEL);
             // 从finder中移除
             _finder.erase(channel->SockFd());
             return true;
         }
+        LOG(DEBUG, "未删除 = %d\n", channel->SockFd());
         return false;
     }
     // 开始监控，并返回活跃的Channel对象地址
-    void Poll(std::vector<Channel *> *actives, int timeout)
+    void Poll(std::vector<Channel *> *actives, int timeout = -1)
     {
         int size = ::epoll_wait(_evfd, _revents, MAX_STRUCT_EPOLL_EVENT_SIZE, timeout);
+        LOG(DEBUG, "size = %d\n", size);
         if (size < 0)
         {
             if (errno == EINTR)
@@ -798,11 +827,163 @@ public:
         return;
     }
 };
+
+// 事件处理循环模块
+// 通过eventfd用于实现事件通知
+/*eventfd: 功能：创建一个eventfd对象，实现对象通知，进行IO时，只允许数据是8字节的大小*/
+/*!!--需要一个任务队列,先将事件触发的事件处理回调压入任务队列中，
+等所有的事件触发完毕，再依次取出任务队列中的任务---*/
+class EventLoop
+{
+private:
+    // 线程id--用于判断当前的任务是否在任务池中
+    std::thread::id _thread_id;
+    // 任务类型
+    using Event_Loop_t = std::function<void()>;
+    // 任务池
+    std::vector<Event_Loop_t> _taskpool;
+    std::mutex _mtx;
+    // 用于事件通知的eventfd
+    int _eventfd;
+    // 对事件进行管理
+    Epoller _poller;
+    // 管理的Channel对象
+    std::unique_ptr<Channel> _channel;
+
+private:
+    // 执行任务队列中的所有任务
+    void RunAllTask()
+    {
+        std::vector<Event_Loop_t> tasks;
+        {
+            std::unique_lock<std::mutex> mtx(_mtx);
+            _taskpool.swap(tasks);
+        }
+        // 执行任务
+        for (auto &task : tasks)
+        {
+            task();
+        }
+    }
+    static int CreateEventfd()
+    {
+        int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd < 0)
+        {
+            LOG(FATAL, "create eventfd failed!\n");
+            abort();
+        }
+        return efd;
+    }
+    // 对eventfd读取数据，是Channel的读事件处理的回调函数
+    void ReadEventfd()
+    {
+        errno = 0;
+        uint64_t val = 0;
+        ssize_t n = ::read(_eventfd, &val, sizeof(val));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                return;
+            LOG(FATAL, "eventfd not read\n");
+            abort();
+        }
+    }
+    // 向eventfd写入数据，唤醒阻塞的线程
+    void WakeEventfd()
+    {
+        errno = 0;
+        uint64_t val = 1;
+        ssize_t n = ::write(_eventfd, &val, sizeof(val));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                return;
+            LOG(FATAL, "eventfd not write\n");
+            abort();
+        }
+    }
+
+public:
+    EventLoop()
+        : _thread_id(std::this_thread::get_id()),
+          _eventfd(CreateEventfd()),
+          _channel(std::make_unique<Channel>(this, _eventfd))
+    {
+        _channel->SetReadEventHandleCallBack(std::bind(&EventLoop::ReadEventfd, this));
+        _channel->EnableReadEventMonitoring();
+    }
+    ~EventLoop()
+    {
+    }
+    bool IsExistsToFd(int fd)
+    {
+        return _poller.IsExists(fd);
+    }
+    // 判断当前任务是否在当前线程中，在就直接执行，不是则压入队列
+    void RunInLoop(const Event_Loop_t &task)
+    {
+        if (IsInLoop())
+        {
+            return task();
+        }
+        else
+        {
+            return PushTaskToLoop(task);
+        }
+    }
+    // 压入队列的操作
+    void PushTaskToLoop(const Event_Loop_t &task)
+    {
+        {
+            std::unique_lock<std::mutex> mtx(_mtx);
+            _taskpool.push_back(task);
+        }
+        // 生产者--消费者
+        // 唤醒阻塞的线程去执行任务
+        WakeEventfd();
+    }
+    // 判断当前线程是否在Loop中
+    bool IsInLoop()
+    {
+        return std::this_thread::get_id() == _thread_id;
+    }
+    /*对事件的操作方法集*/
+    // 修改或增加
+    bool UpdateEvents(Channel *channel)
+    {
+        return _poller.ModifyToEventsMonitoring(channel);
+    }
+    // 移除
+    bool RemoveEvents(Channel *channel)
+    {
+        return _poller.DeleteToEventsMonitoring(channel);
+    }
+    // 启动事件循环--one thread once loop
+    void Start()
+    {
+        // 1.先监控事件
+        std::vector<Channel *> actives;
+        _poller.Poll(&actives);
+        // 处理就绪事件
+        for (auto &channel : actives)
+        {
+            channel->HandleEvents();
+        }
+        // 执行任务队列的任务
+        RunAllTask();
+    }
+};
 void Channel::Remove()
 {
-    _poller->DeleteToEventsMonitoring(this);
+    _eventloop->RemoveEvents(this);
 }
 void Channel::Modify()
 {
-    _poller->ModifyToEventsMonitoring(this);
+   _eventloop->UpdateEvents(this);
+}
+// 判断描述符是否有效
+bool Channel::IsEffective()
+{
+    return _eventloop->IsExistsToFd(_sockfd);
 }
