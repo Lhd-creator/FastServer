@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <pthread.h>
 // 日志等级
 #define INFO 0
@@ -514,6 +515,7 @@ public:
             return false;
         if (!ConnectSocket(ip, port))
             return false;
+        if(!ReuseAddress()) return false;
         LOG(DEBUG, "client connect success!\n");
         return true;
     }
@@ -686,7 +688,10 @@ public:
         {
             // 不管有没有事件触发，只要_event_handler不为空就执行,用于刷新事件活跃度;
             if (_event_handler)
+            {
+                LOG(DEBUG, "执行_event_handler回调!\n");
                 _event_handler();
+            }
             // 读事件就绪
             if (_read_handler)
             {
@@ -697,7 +702,10 @@ public:
         if (IsEffective() && (_revents & EPOLLOUT))
         {
             if (_event_handler)
+            {
+                LOG(DEBUG, "执行_event_handler回调!\n");
                 _event_handler();
+            }
             // 写事件就绪
             if (_write_handler)
             {
@@ -709,12 +717,22 @@ public:
         {
             // 异常事件
             LOG(DEBUG, "异常事件触发!\n");
+            if (_event_handler)
+            {
+                LOG(DEBUG, "执行_event_handler回调!\n");
+                _event_handler();
+            }
             _exception_handler();
         }
         else if ((IsEffective()) && (_revents & EPOLLHUP) && _close_handler)
         {
             // 挂断事件
             LOG(DEBUG, "连接挂断!\n");
+            if (_event_handler)
+            {
+                LOG(DEBUG, "执行_event_handler回调!\n");
+                _event_handler();
+            }
             _close_handler();
         }
         else
@@ -828,6 +846,191 @@ public:
     }
 };
 
+// 定时器时间轮
+using timeTask_t = std::function<void()>;
+using Release_t = std::function<void()>;
+// 任务类
+struct TimerTask
+{
+    uint64_t _id;           // 任务对象的id--外部设置
+    uint32_t _timeout;      // 超时时间--外部设置
+    timeTask_t _task_cb;    // 析构时执行的回调方法--外部设置
+    Release_t _release_cb;  // 从时间轮中移除TimeTask对象
+    bool _iscancel = false; // 表示任务事都取消？--true == 是 false == 否
+    TimerTask(uint64_t id, uint32_t timeout, const timeTask_t &task) : _id(id), _timeout(timeout), _task_cb(task)
+    {
+    }
+    ~TimerTask()
+    {
+        // 析构时执行回调方法--断开超时链接
+        if (!_iscancel)
+            _task_cb();
+        // 执行完从时间轮中移除
+        _release_cb();
+    }
+    // 设置释放资源的回调方法
+    void SetReleaseCb(const Release_t release)
+    {
+        _release_cb = release;
+    }
+    // 取消本任务
+    void Cancel()
+    {
+        _iscancel = true;
+    }
+};
+// 时间轮刻度等级
+static const int SECOND_WHEEL = 60;
+static const int MINUTE_WHEEL = 60;
+static const int HOUR_WHEEL = 24;
+// 时间轮定时器
+class TimeWheel
+{
+private:
+    using TaskPtr = std::shared_ptr<TimerTask>;
+    using WeakTaskPtr = std::weak_ptr<TimerTask>;
+    static int CreateTimerfd()
+    {
+        int timerfd = ::timerfd_create(CLOCK_MONOTONIC, 0);
+        if (timerfd < 0)
+        {
+            LOG(FATAL, "timerfd_create error!\n");
+            abort();
+        }
+        // 设置第一次的超时时间
+        struct itimerspec settime;
+        settime.it_value.tv_sec = 1;
+        settime.it_value.tv_nsec = 0;
+
+        // 设置第一次之后的超时时间
+        settime.it_interval.tv_sec = 1;
+        settime.it_interval.tv_nsec = 0;
+        int res = ::timerfd_settime(timerfd, 0, &settime, nullptr);
+        if (res < 0)
+        {
+            LOG(FATAL,"timerfd_settime error!\n");
+            abort();
+        }
+        return timerfd;
+    }
+    // 先读取定时器内容
+    void ReadTimer()
+    {
+        uint64_t flag = 0;
+        ssize_t n = ::read(_timerfd, &flag, sizeof(flag));
+        if (n < 0)
+        {
+            LOG(ERROR, "read error!\n");
+            abort();
+        }
+    }
+    // 外界调用该函数--1s/次
+    void RunTimeTask()
+    {
+        _tick = (_tick + 1) % _capacity;
+        // 析构该位置挂载的所有任务对象
+        _wheels[_tick].clear();
+    }
+    // 读取 + 执行
+    void OnTime()
+    {
+        ReadTimer();
+        RunTimeTask();
+    }
+    // 向时间轮添加任务对象
+    void AddTimeTaskToLoop(uint64_t id, uint32_t timeout, const timeTask_t &task)
+    {
+        // 构建TimerTask对象
+        TaskPtr newTaskTPtr(new TimerTask(id, timeout, task));
+        newTaskTPtr->SetReleaseCb(std::bind(&TimeWheel::RemoveTaskInTimeWheel, this, id));
+        // 添加进时间轮
+        int pos = (_tick + timeout) % _capacity;
+        _wheels[pos].push_back(newTaskTPtr);
+        // 添加进查找表
+        _timers[id] = WeakTaskPtr(newTaskTPtr);
+    }
+    // 延迟/刷新任务执行的时间
+    void FlushTaskTimeToLoop(uint64_t id)
+    {
+        auto pos = _timers.find(id);
+        if (pos == _timers.end())
+        {
+            return;
+        }
+        // 获取被weak_ptr管理的对象
+        TaskPtr ptr = _timers[id].lock();
+        // 计算新的时钟位置
+        int newpos = (_tick + ptr->_timeout) % _capacity;
+        // 重新添加
+        _wheels[newpos].push_back(ptr);
+    }
+    // 取消任务
+    void CancelTimeTaskToLoop(uint64_t id)
+    {
+        auto pos = _timers.find(id);
+        if (pos == _timers.end())
+        {
+            return;
+        }
+        TaskPtr ptr = _timers[id].lock();
+        if (ptr)
+            ptr->Cancel();
+    }
+    // 从时间轮中移除任务对象
+    void RemoveTaskInTimeWheel(uint64_t id)
+    {
+        auto pos = _timers.find(id);
+        if (pos != _timers.end())
+        {
+            _timers.erase(id);
+        }
+    }
+
+private:
+    // 时间轮
+    std::vector<std::vector<TaskPtr>> _wheels;
+    // 指针--指向的时钟位置任务被执行
+    int _tick;
+    // 时间轮的最大延迟时间
+    int _capacity;
+    // 通过id找到weak_ptr管理的TimerTask对象--解决循环引用
+    std::unordered_map<uint64_t, WeakTaskPtr> _timers;
+    // 定时器fd
+    int _timerfd;
+    // 挂载channel的eventloop
+    EventLoop *_loop;
+    // 监控定时器fd的channel
+    std::unique_ptr<Channel> _time_channel;
+
+public:
+    TimeWheel(EventLoop *loop, int timelevel = SECOND_WHEEL)
+        : _tick(0),
+          _capacity(timelevel),
+          _wheels(timelevel),
+          _timerfd(CreateTimerfd()),
+          _loop(loop),
+          _time_channel(std::make_unique<Channel>(_loop, _timerfd))
+    {
+        _time_channel->SetReadEventHandleCallBack(std::bind(&TimeWheel::OnTime, this));
+        _time_channel->EnableReadEventMonitoring();
+    }
+    // 删除任务对象
+    void DeleteTaskObjInTimeWheel(uint64_t id);
+    // 向eventloop中添加任务
+    void AddTimerTask(uint64_t id, uint32_t timeout, const timeTask_t &task_cb);
+    void FlushTaskTime(uint64_t id);
+    void CancelTask(uint64_t id);
+    // 只能在组件内调用，有线程安全的问题
+    bool HasTimer(uint64_t id)
+    {
+        auto pos = _timers.find(id);
+        if (pos != _timers.end())
+        {
+            return true;
+        }
+        return false;
+    }
+};
 // 事件处理循环模块
 // 通过eventfd用于实现事件通知
 /*eventfd: 功能：创建一个eventfd对象，实现对象通知，进行IO时，只允许数据是8字节的大小*/
@@ -849,6 +1052,7 @@ private:
     Epoller _poller;
     // 管理的Channel对象
     std::unique_ptr<Channel> _channel;
+    TimeWheel _time_wheel;
 
 private:
     // 执行任务队列中的所有任务
@@ -908,7 +1112,8 @@ public:
     EventLoop()
         : _thread_id(std::this_thread::get_id()),
           _eventfd(CreateEventfd()),
-          _channel(std::make_unique<Channel>(this, _eventfd))
+          _channel(std::make_unique<Channel>(this, _eventfd)),
+          _time_wheel(this)
     {
         _channel->SetReadEventHandleCallBack(std::bind(&EventLoop::ReadEventfd, this));
         _channel->EnableReadEventMonitoring();
@@ -959,6 +1164,26 @@ public:
     {
         return _poller.DeleteToEventsMonitoring(channel);
     }
+    // 添加任务进时间轮
+    void PushTaskInTimer(uint64_t id, uint32_t timeout, const Event_Loop_t &task_cb)
+    {
+        return _time_wheel.AddTimerTask(id, timeout, task_cb);
+    }
+    // 刷新事件执行时间
+    void DelayStartTaskTime(uint64_t id)
+    {
+        return _time_wheel.FlushTaskTime(id);
+    }
+    // 取消任务
+    void CancelTask(uint64_t id)
+    {
+        return _time_wheel.CancelTask(id);
+    }
+    // 是否存在某个任务
+    bool HasTask(uint64_t id)
+    {
+        return _time_wheel.HasTimer(id);
+    }
     // 启动事件循环--one thread once loop
     void Start()
     {
@@ -974,16 +1199,33 @@ public:
         RunAllTask();
     }
 };
+
 void Channel::Remove()
 {
     _eventloop->RemoveEvents(this);
 }
 void Channel::Modify()
 {
-   _eventloop->UpdateEvents(this);
+    _eventloop->UpdateEvents(this);
 }
 // 判断描述符是否有效
 bool Channel::IsEffective()
 {
     return _eventloop->IsExistsToFd(_sockfd);
+}
+void TimeWheel::DeleteTaskObjInTimeWheel(uint64_t id)
+{
+    return _loop->RunInLoop(std::bind(&TimeWheel::RemoveTaskInTimeWheel, this, id));
+}
+void TimeWheel::AddTimerTask(uint64_t id, uint32_t timeout, const timeTask_t &task_cb)
+{
+    _loop->RunInLoop(std::bind(&TimeWheel::AddTimeTaskToLoop, this, id, timeout, task_cb));
+}
+void TimeWheel::FlushTaskTime(uint64_t id)
+{
+    _loop->RunInLoop(std::bind(&TimeWheel::FlushTaskTimeToLoop, this, id));
+}
+void TimeWheel::CancelTask(uint64_t id)
+{
+    return _loop->RunInLoop(std::bind(&TimeWheel::CancelTimeTaskToLoop, this, id));
 }
