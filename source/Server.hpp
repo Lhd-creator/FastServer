@@ -504,7 +504,16 @@ public:
     ssize_t Recv(void *buffer, size_t len, int flag = 0)
     {
         ssize_t n = ::recv(_sockfd, buffer, len, flag);
-        // 由外部判断是否接收数据成功
+        if (n <= 0)
+        {
+            if (errno == EINTR || errno == EAGAIN)
+            {
+                return 0;
+            }
+            LOG(ERROR, "socket recv error!\n");
+            return -1;
+        }
+        // 由外部判断是否发送成功
         return n;
     }
     ssize_t NoBlockSend(void *buffer, size_t len)
@@ -513,7 +522,19 @@ public:
     }
     ssize_t Send(const void *buffer, size_t len, int flag = 0)
     {
+        if (len == 0)
+            return 0;
+        errno = 0;
         ssize_t n = ::send(_sockfd, buffer, len, flag);
+        if (n <= 0)
+        {
+            if (errno == EINTR || errno == EAGAIN)
+            {
+                return 0;
+            }
+            LOG(ERROR, "socket send error!\n");
+            return -1;
+        }
         // 由外部判断是否发送成功
         return n;
     }
@@ -1200,6 +1221,10 @@ public:
     {
         return std::this_thread::get_id() == _thread_id;
     }
+    bool AssertInLoop()
+    {
+        assert(std::this_thread::get_id() == _thread_id);
+    }
     /*对事件的操作方法集*/
     // 修改或增加
     bool UpdateEvents(Channel *channel)
@@ -1246,36 +1271,6 @@ public:
         RunAllTask();
     }
 };
-
-void Channel::Remove()
-{
-    _eventloop->RemoveEvents(this);
-}
-void Channel::Modify()
-{
-    _eventloop->UpdateEvents(this);
-}
-// 判断描述符是否有效
-bool Channel::IsEffective()
-{
-    return _eventloop->IsExistsToFd(_sockfd);
-}
-void TimeWheel::DeleteTaskObjInTimeWheel(uint64_t id)
-{
-    return _loop->RunInLoop(std::bind(&TimeWheel::RemoveTaskInTimeWheel, this, id));
-}
-void TimeWheel::AddTimerTask(uint64_t id, uint32_t timeout, const timeTask_t &task_cb)
-{
-    _loop->RunInLoop(std::bind(&TimeWheel::AddTimeTaskToLoop, this, id, timeout, task_cb));
-}
-void TimeWheel::FlushTaskTime(uint64_t id)
-{
-    _loop->RunInLoop(std::bind(&TimeWheel::FlushTaskTimeToLoop, this, id));
-}
-void TimeWheel::CancelTask(uint64_t id)
-{
-    return _loop->RunInLoop(std::bind(&TimeWheel::CancelTimeTaskToLoop, this, id));
-}
 
 class Any
 {
@@ -1351,36 +1346,340 @@ public:
         return *this;
     }
 };
-//连接模块
+// 连接模块
 enum class Connection_Statu
 {
-    //链接关闭状态
+    // 链接关闭状态
     DISCONNECTED,
-    //连接中状态
+    // 连接中状态
     CONNECTING,
-    //连接成功状态
+    // 连接成功状态
     CONNECTED,
-    //待关闭状态
+    // 待关闭状态
     DISCONNECTING
 };
-class Connection
+static const int MAX_BUFF_SIZE = 65536;
+class Connection;
+using ConnectionPtr = std::shared_ptr<Connection>;
+
+class Connection : public std::enable_shared_from_this<Connection>
 {
 private:
     // 每个连接的唯一id标识
     uint64_t _con_id;
+    // 事件循环处理器
+    EventLoop *_loop;
     // 分配的套接字
-    int sockfd;
+    int _sockfd;
+    // 是否启动非活跃连接销毁
+    bool _enable_inactive_release;
     // 事件管理器
     Channel _channel;
     // 接收缓冲区
     Buffer _recv_buff;
     // 发送缓冲区
     Buffer _send_buff;
-    //分配的套接字管理器
+    // 分配的套接字管理器
     Socket _socket;
-    //上下文处理器
-    Any _conntext;
-    //当前链接的状态
+    // 上下文处理器
+    Any _context;
+    // 当前链接的状态
     Connection_Statu _con_statu;
+    // 回调方法集
+    // 连接成功后该调用的方法
+    using ConnectedCallBack = std::function<void(const ConnectionPtr &)>;
+    // 业务处理回调方法
+    using OnMessageCallBack = std::function<void(const ConnectionPtr &, Buffer *buff)>;
+    using CloseCallBack = std::function<void(const ConnectionPtr &)>;
+    using AnyEventCallBack = std::function<void(const ConnectionPtr &)>;
+    using ServerCloseCallBack = std::function<void(const ConnectionPtr &)>;
+    ConnectedCallBack _connected_cb;
+    OnMessageCallBack _message_cb;
+    CloseCallBack _close_cb;
+    AnyEventCallBack _event_cb;
+    ServerCloseCallBack _server_close_cb;
 
+private:
+    void SendInLoop(char *data, size_t len)
+    {
+        if (_con_statu == Connection_Statu::DISCONNECTED)
+            return;
+        _send_buff.WriteAndPush(data, len);
+        // 启动写事件监控
+        if (_channel.IsWriteable() == false)
+        {
+            _channel.EnableWriteEventMonitoring();
+        }
+    }
+    // 实际释放的接口
+    void ReleaseInLoop()
+    {
+        // 1.更改状态
+        _con_statu = Connection_Statu::DISCONNECTED;
+        // 2.移除事件监控
+        _channel.DisableAllEventMonitorin();
+        // 3.关闭描述符
+        _socket.Close();
+        // 4.如果定时器中还存在任务就取消
+        if (_loop->HasTask(_con_id))
+            CancelInactiveReleaseInLoop();
+        // 5.调用关闭回调函数
+        if (_close_cb)
+            _close_cb(shared_from_this());
+        // 移除服务器内部的管理信息
+        if (_server_close_cb)
+            _server_close_cb(shared_from_this());
+    }
+    void ShutDownInLoop()
+    {
+        _con_statu = Connection_Statu::DISCONNECTING;
+        if (_recv_buff.ReadAbleSize() > 0)
+        {
+            if (_message_cb)
+            {
+                _message_cb(shared_from_this(), &_recv_buff);
+            }
+        }
+        if (_send_buff.ReadAbleSize() > 0)
+        {
+            // 启动写事件监控
+            if (_channel.IsWriteable() == false)
+            {
+                _channel.EnableWriteEventMonitoring();
+            }
+        }
+        if (_send_buff.ReadAbleSize() == 0)
+        {
+            ReleaseInLoop();
+        }
+    }
+    void EnableInactiveReleaseInLoop(int sec)
+    {
+        _enable_inactive_release = true;
+        // 2.添加定时销毁任务
+        // 如果存在则刷新
+        if (_loop->HasTask(_con_id))
+        {
+            _loop->DelayStartTaskTime(_con_id);
+        }
+        // 不存在就新增
+        _loop->PushTaskInTimer(_con_id, sec, std::bind(&Connection::ReleaseInLoop, this));
+    }
+    // 取消非活跃连接销毁
+    void CancelInactiveReleaseInLoop()
+    {
+        _enable_inactive_release = false;
+        if (_loop->HasTask(_con_id))
+        {
+            _loop->CancelTask(_con_id);
+        }
+    }
+    void UpdateInLoop(const Any &context,
+                      const ConnectedCallBack &con_cb,
+                      const OnMessageCallBack &msg_cb,
+                      const CloseCallBack &close_cb,
+                      const AnyEventCallBack &event_cb)
+    {
+        _context = context;
+        _connected_cb = con_cb;
+        _message_cb = msg_cb;
+        _close_cb = close_cb;
+        _event_cb = event_cb;
+    }
+    // 获取连接之后的操作
+    void ConfigAndStartReadInLoop()
+    {
+        // 1.判断状态是否是CONNECTING
+        assert(_con_statu == Connection_Statu::CONNECTING);
+        _con_statu = Connection_Statu::CONNECTED;
+        // 启动读事件监控
+        _channel.EnableReadEventMonitoring();
+        if (_connected_cb)
+        {
+            _connected_cb(shared_from_this());
+        }
+    }
+    void HandleRead()
+    {
+        char buff[MAX_BUFF_SIZE];
+        ssize_t n = _socket.NoBlockRecv(buff, MAX_BUFF_SIZE - 1);
+        if (n < 0)
+        {
+            return ShutDownInLoop();
+        }
+        // 将数据放入输入缓冲区
+        _recv_buff.WriteAndPush(buff, n);
+        if (_recv_buff.ReadAbleSize() > 0)
+        {
+            return _message_cb(shared_from_this(), &_recv_buff);
+        }
+    }
+    void HandleWrite()
+    {
+        ssize_t n = _socket.NoBlockSend(_send_buff.ReadPosition(), _recv_buff.ReadAbleSize());
+        if (n < 0)
+        {
+            // 发送数据失败就关闭连接
+            if (_recv_buff.ReadAbleSize() > 0)
+            {
+                _message_cb(shared_from_this(), &_recv_buff);
+            }
+            // 真正关闭连接
+            return ReleaseInLoop();
+        }
+        _send_buff.MoveReadOffset(n);
+        // 没数据了,就关闭写事件监控
+        if (_send_buff.ReadAbleSize() == 0)
+        {
+            _channel.DisableWriteEventMonitoring();
+        }
+        if (_con_statu == Connection_Statu::DISCONNECTING && _recv_buff.ReadAbleSize() == 0)
+        {
+            return ReleaseInLoop();
+        }
+        return;
+    }
+    // 触发挂断事件
+    void HandleClose()
+    {
+        if (_recv_buff.ReadAbleSize() > 0)
+        {
+            _message_cb(shared_from_this(), &_recv_buff);
+        }
+        return ReleaseInLoop();
+    }
+    void HandleError()
+    {
+        return ReleaseInLoop();
+    }
+    // 刷新连接的活跃度/销毁
+    void HandleEvent()
+    {
+        if (_enable_inactive_release == true)
+        {
+            _loop->DelayStartTaskTime(_con_id);
+        }
+        if (_event_cb)
+            _event_cb(shared_from_this());
+    }
+
+public:
+    Connection(EventLoop *loop, uint64_t con_id, int sockfd)
+        : _loop(loop),
+          _con_id(con_id),
+          _sockfd(sockfd),
+          _channel(loop, sockfd),
+          _enable_inactive_release(false),
+          _con_statu(Connection_Statu::CONNECTING)
+    {
+        _channel.SetCloseHandleCallBack(std::bind(&Connection::HandleClose, this));
+        _channel.SetEventHandleCallBack(std::bind(&Connection::HandleEvent, this));
+        _channel.SetExceptEventHandleCallBack(std::bind(&Connection::HandleError, this));
+        _channel.SetReadEventHandleCallBack(std::bind(&Connection::HandleRead, this));
+        _channel.SetWriteEventHandleCallBack(std::bind(&Connection::HandleWrite, this));
+    }
+    ~Connection()
+    {
+    }
+    // 将待发送数据填入缓冲区，并且设置写事件监控
+    void Send(char *data, size_t len)
+    {
+        _loop->RunInLoop(std::bind(&Connection::SendInLoop, this, data, len));
+    }
+    // 要等到缓冲区清空才能释放连接
+    void ShutDown()
+    {
+        _loop->RunInLoop(std::bind(&Connection::ShutDownInLoop, this));
+    }
+    // 启用非活跃连接
+    void EnableInactiveRelease(int sec)
+    {
+        _loop->RunInLoop(std::bind(&Connection::EnableInactiveReleaseInLoop, this, sec));
+    }
+    void CancelInactiveRelease()
+    {
+        _loop->RunInLoop(std::bind(&Connection::CancelInactiveReleaseInLoop, this));
+    }
+    // 协议切换--非线程安全
+    void Update(const Any &context,
+                const ConnectedCallBack &con_cb,
+                const OnMessageCallBack &msg_cb,
+                const CloseCallBack &close_cb,
+                const AnyEventCallBack &event_cb)
+    {
+        _loop->AssertInLoop();
+        _loop->RunInLoop(std::bind(&Connection::UpdateInLoop, this, context, con_cb, msg_cb, close_cb, event_cb));
+    }
+    void SetConnectedCallBack(const ConnectedCallBack &con_cb)
+    {
+        _connected_cb = con_cb;
+    }
+    void SetOnMessageCallBack(const OnMessageCallBack &msg_cb)
+    {
+        _message_cb = msg_cb;
+    }
+    void SetCloseCallBack(const CloseCallBack &close_cb)
+    {
+        _close_cb = close_cb;
+    }
+    void SetAnyEventCallBack(const AnyEventCallBack &event_cb)
+    {
+        _event_cb = event_cb;
+    }
+    // 获取私有成员
+    int Fd()
+    {
+        return _sockfd;
+    }
+    int Id()
+    {
+        return _con_id;
+    }
+    Any *Context()
+    {
+        return &_context;
+    }
+    bool IsConnected()
+    {
+        return _con_statu == Connection_Statu::CONNECTED;
+    }
+    void SetContext(const Any &context)
+    {
+        _context = context;
+    }
+    // 连接就绪后，对kConnection的Channel进行设置,启动读监控，并调用ConnectedCallBack函数
+    void ConfigAndStartRead()
+    {
+        _loop->RunInLoop(std::bind(&Connection::ConfigAndStartReadInLoop, this));
+    }
 };
+
+void Channel::Remove()
+{
+    _eventloop->RemoveEvents(this);
+}
+void Channel::Modify()
+{
+    _eventloop->UpdateEvents(this);
+}
+// 判断描述符是否有效
+bool Channel::IsEffective()
+{
+    return _eventloop->IsExistsToFd(_sockfd);
+}
+void TimeWheel::DeleteTaskObjInTimeWheel(uint64_t id)
+{
+    return _loop->RunInLoop(std::bind(&TimeWheel::RemoveTaskInTimeWheel, this, id));
+}
+void TimeWheel::AddTimerTask(uint64_t id, uint32_t timeout, const timeTask_t &task_cb)
+{
+    _loop->RunInLoop(std::bind(&TimeWheel::AddTimeTaskToLoop, this, id, timeout, task_cb));
+}
+void TimeWheel::FlushTaskTime(uint64_t id)
+{
+    _loop->RunInLoop(std::bind(&TimeWheel::FlushTaskTimeToLoop, this, id));
+}
+void TimeWheel::CancelTask(uint64_t id)
+{
+    return _loop->RunInLoop(std::bind(&TimeWheel::CancelTimeTaskToLoop, this, id));
+}
