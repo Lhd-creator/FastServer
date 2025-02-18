@@ -14,6 +14,7 @@
 #include <vector>
 #include <cassert>
 #include <cstring>
+#include <typeinfo>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,15 +26,8 @@
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <pthread.h>
-// 日志等级
-#define INFO 0
-#define DEBUG 1
-#define WARNING 2
-#define ERROR 3
-#define FATAL 4
-// 打印方式
-#define LOGTOSCREEN 5
-#define LOGTOFILE 6
+
+/*这是一个基于事件驱动型的reactor服务器框架*/
 
 // 缓冲区大小
 #define SIZE 1024
@@ -48,157 +42,209 @@
 #define DEFAULT_BACKQUEUE_MAX 8
 // 默认的socket描述符
 #define DEFAULTSOCKFD -1
-struct LogData
+// 日志
+// 日志等级和打印模式
+const std::string DEFAULTSTR = "Log.txt";
+enum
 {
-    std::string _loglevel;    // 日志等级
-    std::string _curfilename; // 当前文件名
-    int _line;                // 行号
-    std::string _curlogtime;  // 当前日志信息出现的时间
-    std::string _loginfo;     // 日志信息
+    DEBUG = 1,
+    INFO,
+    WARNING,
+    ERROR,
+    FATAL,
+    _SCREEN_TYPE_,
+    _FILE_TYPE
 };
+struct Logmessage
+{
+    std::string _level; // 等级
+    pid_t _pid;
+    std::string _filename;   // 文件名
+    int _filenumber;         // 行号
+    std::string _curr_time;  // 获取日志信息出现的时间
+    std::string _logmessage; // 信息
+};
+
+std::string LevelToString(int level)
+{
+    switch (level)
+    {
+    case DEBUG:
+        return "DEBUG";
+        break;
+    case INFO:
+        return "INFO";
+        break;
+    case WARNING:
+        return "WARNING";
+        break;
+    case ERROR:
+        return "ERROR";
+        break;
+    case FATAL:
+        return "FATAL";
+        break;
+    default:
+        return "UNKNOW";
+        break;
+    }
+}
+std::string GetCurrTime()
+{
+    time_t now_time = time(nullptr);
+    struct tm *curr_time = localtime(&now_time);
+    // 转换为string格式
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%d-%02d-%02d %02d:%02d:%02d",
+             curr_time->tm_year + 1900, curr_time->tm_mon + 1, curr_time->tm_mday, curr_time->tm_hour, curr_time->tm_min, curr_time->tm_sec);
+    return buf;
+}
 class Log
 {
-private:
-    int _type;
-    std::string _logfile;
-    std::mutex _mtx;
-    bool _flag = false;
+    void LogMsgToScreen(const Logmessage &logmsg)
+    {
+        printf("[%s][%d][%s][%d][%s] %s",
+               logmsg._level.c_str(),
+               logmsg._pid, logmsg._filename.c_str(),
+               logmsg._filenumber,
+               logmsg._curr_time.c_str(),
+               logmsg._logmessage.c_str());
+    }
+    void LogMsgToFile(const Logmessage &logmsg)
+    {
+        char buf_info[2048] = "\0";
+        snprintf(buf_info, sizeof(buf_info), "[%s][%d][%s][%d][%s] %s",
+                 logmsg._level.c_str(),
+                 logmsg._pid, logmsg._filename.c_str(),
+                 logmsg._filenumber, logmsg._curr_time.c_str(),
+                 logmsg._logmessage.c_str());
+        /*--系统调用版本--*/
+        // int fd = open(_logfile.c_str(),O_CREAT | O_WRONLY | O_APPEND,0666);
+        // if(fd < 0)
+        // {
+        //     perror("open");
+        //     return;
+        // }
+        // write(fd,buf_info,sizeof(buf_info));
 
-private:
-    std::string GetCurTime()
-    {
-        char timeBuffer[TIMTSIZE];
-        // 获取当前系统时间
-        time_t nowtime = time(nullptr);
-        // 转换成年月日
-        struct tm *timePtr = localtime(&nowtime);
-        snprintf(timeBuffer, sizeof(timeBuffer), "%d-%02d-%02d %02d:%02d:%02d",
-                 timePtr->tm_year + 1900,
-                 timePtr->tm_mon + 1,
-                 timePtr->tm_mday,
-                 timePtr->tm_hour,
-                 timePtr->tm_min,
-                 timePtr->tm_sec);
-        return timeBuffer;
-    }
-    void LogMsgToScreen(const LogData &loginfo)
-    {
-        printf("[%s][%s][%d][%s] %s",
-               loginfo._loglevel.c_str(),
-               loginfo._curfilename.c_str(),
-               loginfo._line, loginfo._curlogtime.c_str(),
-               loginfo._loginfo.c_str());
-    }
-    void LogMsgToFile(const LogData &loginfo)
-    {
-        char outbuffer[SIZE];
-        // 格式化填充进buffer中
-        snprintf(outbuffer, sizeof(outbuffer), "[%s][%s][%d][%s] %s",
-                 loginfo._loglevel.c_str(),
-                 loginfo._curfilename.c_str(),
-                 loginfo._line,
-                 loginfo._curlogtime.c_str(),
-                 loginfo._loginfo.c_str());
-        std::ofstream ofs(_logfile, std::ios::app | std::ios::out | std::ios::binary);
-        if (!ofs.is_open())
+        /*--c++提供的fstream--*/
+        std::ofstream out;
+        out.open(_logfile, std::ios::out | std::ios::app | std::ios::binary);
+        if (!out.is_open())
             return;
-        ofs.write(outbuffer, sizeof(outbuffer));
-        ofs.close();
+        out.write(buf_info, sizeof(buf_info));
+        out.close();
     }
-    void FlushLogMsg(const LogData &loginfo)
+    void FlushLogMsg(int level, const Logmessage &logmsg)
     {
-        std::lock_guard<std::mutex> Lock(_mtx);
+        // c++11的锁
+        //  _mutex.lock();
+        // RAII类型的锁
+        std::unique_lock<std::mutex> lock(_mtx);
         switch (_type)
         {
-        case LOGTOSCREEN:
-            LogMsgToScreen(loginfo);
+        case _SCREEN_TYPE_:
+            LogMsgToScreen(logmsg);
             break;
-        case LOGTOFILE:
-            LogMsgToFile(loginfo);
+        case _FILE_TYPE:
+            LogMsgToFile(logmsg);
             break;
         }
     }
-    std::string LevelToString(int level)
+    Log(const std::string &logfile = DEFAULTSTR) : _logfile(logfile), _type(_SCREEN_TYPE_)
     {
-        switch (level)
-        {
-        case DEBUG:
-            return "DEBUG";
-            break;
-        case INFO:
-            return "INFO";
-            break;
-        case WARNING:
-            return "WARNING";
-            break;
-        case ERROR:
-            return "ERROR";
-            break;
-        case FATAL:
-            return "FATAL";
-            break;
-        default:
-            return "UNKNOW";
-            break;
-        }
     }
 
 public:
-    Log(const std::string logfile = "./log.txt") : _logfile(logfile), _type(LOGTOSCREEN)
+    Log(const Log &lg) = delete;
+    Log(Log &lg) = delete;
+    Log(Log &&lg) = delete;
+    void ModPrintFormat(int type)
     {
+        std::unique_lock<std::mutex> lock(_mtx);
+        _type = type;
+    }
+    void LogMessage(int level, std::string filename, int filenumber, const char *format, ...) // 注意-->可变函数参数
+    {
+        if (level == DEBUG && _isopen)
+            return;
+        Logmessage msg;
+        msg._level = LevelToString(level);
+        msg._filename = filename;
+        msg._pid = getpid();
+        msg._filenumber = filenumber;
+        msg._curr_time = GetCurrTime();
+        // 注意：取出可变参数的固定写法
+        va_list _ap;           // 创建变量,本质是一个指针
+        va_start(_ap, format); // 将参数列表中离...最近的确定的参数传入
+        char log_info[512];
+        vsnprintf(log_info, sizeof(log_info), format, _ap);
+        va_end(_ap); // 销毁_ap
+        msg._logmessage = log_info;
+        FlushLogMsg(level, msg);
     }
     ~Log()
     {
     }
-    void ModifyType(int type)
+    void EnableFiltration(bool flag)
     {
-        _type = type;
+        std::unique_lock<std::mutex> lock(_mtx);
+        _isopen = flag;
     }
-    // 是否过滤DEBUG级别日志信息--flag
-    void LogMessage(int level, std::string filename, int filenumber, const char *format, ...)
+    static Log *GetInstance(const std::string &logfile = DEFAULTSTR)
     {
-        if (level == DEBUG && _flag)
-            return;
-        LogData info;
-        info._loglevel = LevelToString(level);
-        info._curfilename = filename;
-        info._line = filenumber;
-        info._curlogtime = GetCurTime();
-        va_list st;
-        va_start(st, format);
-        char infoBuffer[SIZE];
-        vsnprintf(infoBuffer, sizeof(infoBuffer), format, st);
-        info._loginfo = infoBuffer;
-        FlushLogMsg(info);
+        // 双重检查锁定模式
+        if (_lg == nullptr)
+        {
+            std::unique_lock<std::mutex> lock(_static_mtx);
+            if (_lg == nullptr)
+            {
+                _lg = new Log(logfile);
+            }
+        }
+        return _lg;
     }
-    void IsOpenFiltration(int flag)
-    {
-        _flag = flag;
-    }
+
+private:
+    static Log *_lg;
+    int _type;
+    std::string _logfile;
+    std::mutex _mtx;
+    static std::mutex _static_mtx;
+    bool _isopen = false;
 };
-Log lg;
-#define LOG(_LEVEL_, format, ...)                                          \
-    do                                                                     \
-    {                                                                      \
-        lg.LogMessage(_LEVEL_, __FILE__, __LINE__, format, ##__VA_ARGS__); \
+std::mutex Log::_static_mtx;
+Log *Log::_lg = nullptr;
+static std::unique_ptr<Log> _ptr(Log::GetInstance());
+// 打开过滤器
+#define EnabelFILTRATION()            \
+    do                                \
+    {                                 \
+        _ptr->EnableFiltration(true); \
     } while (0)
-#define MODLOGTYPE(type, _LEVEL_, format, ...)                             \
-    do                                                                     \
-    {                                                                      \
-        lg.ModifyType(type);                                               \
-        lg.LogMessage(_LEVEL_, __FILE__, __LINE__, format, ##__VA_ARGS__); \
+// 关闭过滤器
+#define ClOSEFILTRATION                \
+    do                                 \
+    {                                  \
+        _ptr->EnableFiltration(false); \
     } while (0)
-// 启用过滤
-#define OPEN_FILTRATION_DEBUG()    \
-    do                             \
-    {                              \
-        lg.IsOpenFiltration(true); \
+#define LOG(level, format, ...)                                             \
+    do                                                                      \
+    {                                                                       \
+        _ptr->LogMessage(level, __FILE__, __LINE__, format, ##__VA_ARGS__); \
     } while (0)
-// 关闭过滤
-#define CLOSE_FILTRATION_DEBUG()    \
-    do                              \
-    {                               \
-        lg.IsOpenFiltration(false); \
+
+#define LOGTOSCREEN(level, format, ...)                                     \
+    do                                                                      \
+    {                                                                       \
+        _ptr->ModPrintFormat(_SCREEN_TYPE_);                                \
+        _ptr->LogMessage(level, __FILE__, __LINE__, format, ##__VA_ARGS__); \
+    } while (0)
+
+#define LOGTOFILE(level)                  \
+    do                                    \
+    {                                     \
+        _ptr->ModPrintFormat(_FILE_TYPE); \
     } while (0)
 
 class Buffer
@@ -515,7 +561,8 @@ public:
             return false;
         if (!ConnectSocket(ip, port))
             return false;
-        if(!ReuseAddress()) return false;
+        if (!ReuseAddress())
+            return false;
         LOG(DEBUG, "client connect success!\n");
         return true;
     }
@@ -683,7 +730,7 @@ public:
     // 如果触发了事件，Channel只会调用这个函数
     void HandleEvents()
     {
-        LOG(DEBUG, "start HandleEvents()!\n");
+        LOG(DEBUG, " -----start HandleEvents()---------\n");
         if (IsEffective() && ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)))
         {
             // 不管有没有事件触发，只要_event_handler不为空就执行,用于刷新事件活跃度;
@@ -739,7 +786,7 @@ public:
         {
             /*QAQ---不知道该写啥*/
         }
-        LOG(DEBUG, "HandleEvents() done!\n");
+        LOG(DEBUG, "-------HandleEvents() done-----------\n");
     }
 };
 class Epoller
@@ -908,7 +955,7 @@ private:
         int res = ::timerfd_settime(timerfd, 0, &settime, nullptr);
         if (res < 0)
         {
-            LOG(FATAL,"timerfd_settime error!\n");
+            LOG(FATAL, "timerfd_settime error!\n");
             abort();
         }
         return timerfd;
@@ -1229,3 +1276,111 @@ void TimeWheel::CancelTask(uint64_t id)
 {
     return _loop->RunInLoop(std::bind(&TimeWheel::CancelTimeTaskToLoop, this, id));
 }
+
+class Any
+{
+private:
+    // 内部父类
+    class Holder
+    {
+    public:
+        virtual const std::type_info &Type() = 0;
+        virtual Holder *Clone() = 0;
+    };
+    // 模板子类
+    template <class T>
+    class PlaceHolders : public Holder
+    {
+    public:
+        PlaceHolders(const T &val) : _val(val) {}
+        ~PlaceHolders()
+        {
+        }
+        const std::type_info &Type() override
+        {
+            return typeid(T);
+        }
+        Holder *Clone() override
+        {
+            return new PlaceHolders(_val);
+        }
+
+    public:
+        T _val;
+    };
+    Any &Swap(Any &other)
+    {
+        std::swap(_obj, other._obj);
+        return *this;
+    }
+    Holder *_obj = nullptr;
+
+public:
+    Any() {}
+    ~Any()
+    {
+        if (_obj)
+            delete _obj;
+    }
+    Any(const Any &other) : _obj(other._obj ? (other._obj)->Clone() : nullptr)
+    {
+    }
+    template <typename T>
+    Any(const T &val)
+    {
+        if (_obj == nullptr)
+            _obj = new PlaceHolders<T>(val);
+    }
+    // 获取any管理的资源
+    template <typename T>
+    T *get()
+    {
+        assert(typeid(T) == _obj->Type() && _obj != nullptr);
+        return &((PlaceHolders<T> *)_obj)->_val;
+    }
+    // 重载赋值
+    Any &operator=(const Any &other)
+    {
+        Any(other).Swap(*this);
+        return *this;
+    }
+    template <typename T>
+    Any &operator=(const T &val)
+    {
+        Any(val).Swap(*this);
+        return *this;
+    }
+};
+//连接模块
+enum class Connection_Statu
+{
+    //链接关闭状态
+    DISCONNECTED,
+    //连接中状态
+    CONNECTING,
+    //连接成功状态
+    CONNECTED,
+    //待关闭状态
+    DISCONNECTING
+};
+class Connection
+{
+private:
+    // 每个连接的唯一id标识
+    uint64_t _con_id;
+    // 分配的套接字
+    int sockfd;
+    // 事件管理器
+    Channel _channel;
+    // 接收缓冲区
+    Buffer _recv_buff;
+    // 发送缓冲区
+    Buffer _send_buff;
+    //分配的套接字管理器
+    Socket _socket;
+    //上下文处理器
+    Any _conntext;
+    //当前链接的状态
+    Connection_Statu _con_statu;
+
+};
