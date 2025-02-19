@@ -488,11 +488,11 @@ public:
         server.sin_family = AF_INET;
         // server.sin_addr.s_addr = inet_addr(serverip.c_str());
         ::inet_pton(AF_INET, serverip.c_str(), &server.sin_addr);
-        server.sin_port = htons(serverport);
+        server.sin_port = ::htons(serverport);
         int n = ::connect(_sockfd, (struct sockaddr *)&server, sizeof(server));
         if (n < 0)
         {
-            LOG(ERROR, "client connection server failed!\n");
+            LOG(ERROR, "client connection server failed: %s\n", strerror(errno));
             return false;
         }
         return true;
@@ -582,8 +582,7 @@ public:
             return false;
         if (!ConnectSocket(ip, port))
             return false;
-        if (!ReuseAddress())
-            return false;
+        ReuseAddress();
         LOG(DEBUG, "client connect success!\n");
         return true;
     }
@@ -751,7 +750,6 @@ public:
     // 如果触发了事件，Channel只会调用这个函数
     void HandleEvents()
     {
-        LOG(DEBUG, " -----start HandleEvents()---------\n");
         if (IsEffective() && ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)))
         {
             // 不管有没有事件触发，只要_event_handler不为空就执行,用于刷新事件活跃度;
@@ -807,7 +805,6 @@ public:
         {
             /*QAQ---不知道该写啥*/
         }
-        LOG(DEBUG, "-------HandleEvents() done-----------\n");
     }
 };
 class Epoller
@@ -889,7 +886,6 @@ public:
     void Poll(std::vector<Channel *> *actives, int timeout = -1)
     {
         int size = ::epoll_wait(_evfd, _revents, MAX_STRUCT_EPOLL_EVENT_SIZE, timeout);
-        LOG(DEBUG, "size = %d\n", size);
         if (size < 0)
         {
             if (errno == EINTR)
@@ -898,7 +894,6 @@ public:
             // 生成临时转储文件
             abort();
         }
-        LOG(DEBUG, "epoll_wait return success!\n");
         for (int i = 0; i < size; i++)
         {
             auto iter = _finder.find(_revents[i].data.fd);
@@ -1392,19 +1387,18 @@ private:
     using OnMessageCallBack = std::function<void(const ConnectionPtr &, Buffer *buff)>;
     using CloseCallBack = std::function<void(const ConnectionPtr &)>;
     using AnyEventCallBack = std::function<void(const ConnectionPtr &)>;
-    using ServerCloseCallBack = std::function<void(const ConnectionPtr &)>;
     ConnectedCallBack _connected_cb;
     OnMessageCallBack _message_cb;
     CloseCallBack _close_cb;
     AnyEventCallBack _event_cb;
-    ServerCloseCallBack _server_close_cb;
+    CloseCallBack _server_close_cb;
 
 private:
-    void SendInLoop(char *data, size_t len)
+    void SendInLoop(Buffer buff)
     {
         if (_con_statu == Connection_Statu::DISCONNECTED)
             return;
-        _send_buff.WriteAndPush(data, len);
+        _send_buff.WriteBufferAndPush(buff);
         // 启动写事件监控
         if (_channel.IsWriteable() == false)
         {
@@ -1417,7 +1411,7 @@ private:
         // 1.更改状态
         _con_statu = Connection_Statu::DISCONNECTED;
         // 2.移除事件监控
-        _channel.DisableAllEventMonitorin();
+        _channel.Remove();
         // 3.关闭描述符
         _socket.Close();
         // 4.如果定时器中还存在任务就取消
@@ -1516,7 +1510,7 @@ private:
     }
     void HandleWrite()
     {
-        ssize_t n = _socket.NoBlockSend(_send_buff.ReadPosition(), _recv_buff.ReadAbleSize());
+        ssize_t n = _socket.NoBlockSend(_send_buff.ReadPosition(), _send_buff.ReadAbleSize());
         if (n < 0)
         {
             // 发送数据失败就关闭连接
@@ -1532,10 +1526,10 @@ private:
         if (_send_buff.ReadAbleSize() == 0)
         {
             _channel.DisableWriteEventMonitoring();
-        }
-        if (_con_statu == Connection_Statu::DISCONNECTING && _recv_buff.ReadAbleSize() == 0)
-        {
-            return ReleaseInLoop();
+            if (_con_statu == Connection_Statu::DISCONNECTING)
+            {
+                return ReleaseInLoop();
+            }
         }
         return;
     }
@@ -1550,7 +1544,7 @@ private:
     }
     void HandleError()
     {
-        return ReleaseInLoop();
+        return HandleClose();
     }
     // 刷新连接的活跃度/销毁
     void HandleEvent()
@@ -1570,7 +1564,8 @@ public:
           _sockfd(sockfd),
           _channel(loop, sockfd),
           _enable_inactive_release(false),
-          _con_statu(Connection_Statu::CONNECTING)
+          _con_statu(Connection_Statu::CONNECTING),
+          _socket(sockfd)
     {
         _channel.SetCloseHandleCallBack(std::bind(&Connection::HandleClose, this));
         _channel.SetEventHandleCallBack(std::bind(&Connection::HandleEvent, this));
@@ -1580,11 +1575,15 @@ public:
     }
     ~Connection()
     {
+        LOG(DEBUG, "RELEASE CONNECTION:%p\n", this);
     }
     // 将待发送数据填入缓冲区，并且设置写事件监控
-    void Send(char *data, size_t len)
+    void Send(const char *data, size_t len)
     {
-        _loop->RunInLoop(std::bind(&Connection::SendInLoop, this, data, len));
+        // data有可能是临时空间，避免空间被释放
+        Buffer buff;
+        buff.WriteAndPush(data, len);
+        _loop->RunInLoop(std::bind(&Connection::SendInLoop, this, buff));
     }
     // 要等到缓冲区清空才能释放连接
     void ShutDown()
@@ -1622,6 +1621,10 @@ public:
     {
         _close_cb = close_cb;
     }
+    void SetServerCloseCallBack(const CloseCallBack &close_cb)
+    {
+        _server_close_cb = close_cb;
+    }
     void SetAnyEventCallBack(const AnyEventCallBack &event_cb)
     {
         _event_cb = event_cb;
@@ -1654,6 +1657,52 @@ public:
     }
 };
 
+// Accepter模块
+class Accepter
+{
+private:
+    Socket _listensocket;
+    // 事件管理器
+    Channel _accepter_channel;
+    // 事件监控器
+    EventLoop *_loop;
+    using AccepterCallBack = std::function<void(int)>;
+    AccepterCallBack _accept_cb;
+
+private:
+    void HandleRead()
+    {
+        int clientfd = _listensocket.Accept();
+        if(clientfd < 0)
+        {
+            LOG(ERROR,"get a unless sockfd = %d\n",clientfd);
+            return;
+        }
+        if(_accept_cb) 
+        {
+            _accept_cb(clientfd);
+        }
+    }
+    int GetListenSocketFd(uint16_t port)
+    {
+        _listensocket.CreateServerConnect(port);
+        return _listensocket.Fd();
+    }
+public:
+    Accepter(EventLoop *loop, uint16_t port)
+        : _loop(loop),
+          _accepter_channel(loop, GetListenSocketFd(port))
+    {
+        _accepter_channel.SetReadEventHandleCallBack(std::bind(&Accepter::HandleRead,this));
+        _accepter_channel.EnableReadEventMonitoring();
+    }
+    ~Accepter() 
+    {}
+    void SetAcceptCallBack(const AccepterCallBack& accept_cb)
+    {
+        _accept_cb = accept_cb;
+    }
+};
 void Channel::Remove()
 {
     _eventloop->RemoveEvents(this);
