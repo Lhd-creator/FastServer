@@ -5,6 +5,7 @@
 #include <thread>
 #include <ctime>
 #include <memory>
+#include <condition_variable>
 #include <unordered_map>
 #include <cstdio>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <cassert>
 #include <cstring>
 #include <typeinfo>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -750,7 +752,7 @@ public:
     // 如果触发了事件，Channel只会调用这个函数
     void HandleEvents()
     {
-        if (IsEffective() && ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)))
+        if ((IsEffective()) && ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)))
         {
             // 不管有没有事件触发，只要_event_handler不为空就执行,用于刷新事件活跃度;
             if (_event_handler)
@@ -765,7 +767,7 @@ public:
                 _read_handler();
             }
         }
-        if (IsEffective() && (_revents & EPOLLOUT))
+        if ((IsEffective()) && (_revents & EPOLLOUT))
         {
             if (_event_handler)
             {
@@ -1254,19 +1256,101 @@ public:
     // 启动事件循环--one thread once loop
     void Start()
     {
-        // 1.先监控事件
-        std::vector<Channel *> actives;
-        _poller.Poll(&actives);
-        // 处理就绪事件
-        for (auto &channel : actives)
+        while (true)
         {
-            channel->HandleEvents();
+            // 1.先监控事件
+            std::vector<Channel *> actives;
+            _poller.Poll(&actives);
+            // 处理就绪事件
+            for (auto &channel : actives)
+            {
+                channel->HandleEvents();
+            }
+            // 执行任务队列的任务
+            RunAllTask();
         }
-        // 执行任务队列的任务
-        RunAllTask();
     }
 };
 
+// LoopThread模块
+class LoopThread
+{
+private:
+    std::thread _thread;
+    EventLoop *_loop;
+    std::mutex _mtx;
+    std::condition_variable _cond;
+
+private:
+    void HandlerThread()
+    {
+        EventLoop loop;
+        {
+            std::unique_lock<std::mutex> lock(_mtx);
+            _loop = &loop;
+            _cond.notify_all();
+        }
+        loop.Start();
+    }
+
+public:
+    LoopThread() : _thread(&LoopThread::HandlerThread, this), _loop(nullptr)
+    {
+    }
+    // 获取一个线程内部的EventLoop
+    EventLoop *GetEventLoop()
+    {
+        EventLoop *loop = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(_mtx);
+            _cond.wait(lock, [&]()
+                       { return _loop != nullptr; });
+            loop = _loop;
+        }
+        return loop;
+    }
+};
+// 线程池--RR轮转
+class LoopThreadPool
+{
+private:
+    // 线程数量
+    int _thread_count;
+    int _next_idx;
+    EventLoop *_base_loop;
+    std::vector<LoopThread *> _threads;
+    std::vector<EventLoop *> _loops;
+
+public:
+    LoopThreadPool(EventLoop *base_loop) : _base_loop(base_loop), _next_idx(0), _thread_count(0)
+    {
+    }
+    void SetThreadCount(int count)
+    {
+        _thread_count = count;
+    }
+    void Create()
+    {
+        if (_thread_count > 0)
+        {
+            _threads.resize(_thread_count);
+            _loops.resize(_thread_count);
+            for (int i = 0; i < _thread_count; i++)
+            {
+                _threads[i] = new LoopThread();
+                _loops[i] = _threads[i]->GetEventLoop();
+            }
+        }
+    }
+    EventLoop *DistrEventLoop()
+    {
+        // RR轮转
+        if (_thread_count == 0)
+            return _base_loop;
+        _next_idx = (_next_idx + 1) % _thread_count;
+        return _loops[_next_idx];
+    }
+};
 class Any
 {
 private:
@@ -1673,12 +1757,12 @@ private:
     void HandleRead()
     {
         int clientfd = _listensocket.Accept();
-        if(clientfd < 0)
+        if (clientfd < 0)
         {
-            LOG(ERROR,"get a unless sockfd = %d\n",clientfd);
+            LOG(ERROR, "get a unless sockfd = %d\n", clientfd);
             return;
         }
-        if(_accept_cb) 
+        if (_accept_cb)
         {
             _accept_cb(clientfd);
         }
@@ -1688,21 +1772,132 @@ private:
         _listensocket.CreateServerConnect(port);
         return _listensocket.Fd();
     }
+
 public:
     Accepter(EventLoop *loop, uint16_t port)
         : _loop(loop),
           _accepter_channel(loop, GetListenSocketFd(port))
     {
-        _accepter_channel.SetReadEventHandleCallBack(std::bind(&Accepter::HandleRead,this));
-        _accepter_channel.EnableReadEventMonitoring();
+        _accepter_channel.SetReadEventHandleCallBack(std::bind(&Accepter::HandleRead, this));
     }
-    ~Accepter() 
-    {}
-    void SetAcceptCallBack(const AccepterCallBack& accept_cb)
+    ~Accepter()
+    {
+    }
+    void SetAcceptCallBack(const AccepterCallBack &accept_cb)
     {
         _accept_cb = accept_cb;
     }
+    void Listen()
+    {
+        _accepter_channel.EnableReadEventMonitoring();
+    }
 };
+
+class TcpServer
+{
+private:
+    uint64_t _next_id; // 这是一个自动增长的连接ID，
+    int _port;
+    int _timeout;                                       // 这是非活跃连接的统计时间---多长时间无通信就是非活跃连接
+    bool _enable_inactive_release;                      // 是否启动了非活跃连接超时销毁的判断标志
+    EventLoop _baseloop;                                // 这是主线程的EventLoop对象，负责监听事件的处理
+    Accepter _acceptor;                                 // 这是监听套接字的管理对象
+    LoopThreadPool _pool;                               // 这是从属EventLoop线程池
+    std::unordered_map<uint64_t, ConnectionPtr> _conns; // 保存管理所有连接对应的shared_ptr对象
+
+    using ConnectedCallback = std::function<void(const ConnectionPtr &)>;
+    using MessageCallback = std::function<void(const ConnectionPtr &, Buffer *)>;
+    using ClosedCallback = std::function<void(const ConnectionPtr &)>;
+    using AnyEventCallback = std::function<void(const ConnectionPtr &)>;
+    using Functor = std::function<void()>;
+    ConnectedCallback _connected_callback;
+    MessageCallback _message_callback;
+    ClosedCallback _closed_callback;
+    AnyEventCallback _event_callback;
+
+private:
+    void RunAfterInLoop(const Functor &task, int delay)
+    {
+        _next_id++;
+        _baseloop.PushTaskInTimer(_next_id, delay, task);
+    }
+    // 为新连接构造一个Connection进行管理
+    void NewConnection(int fd)
+    {
+        _next_id++;
+        ConnectionPtr conn(new Connection(_pool.DistrEventLoop(), _next_id, fd));
+        conn->SetOnMessageCallBack(_message_callback);
+        conn->SetCloseCallBack(_closed_callback);
+        conn->SetConnectedCallBack(_connected_callback);
+        conn->SetAnyEventCallBack(_event_callback);
+        conn->SetServerCloseCallBack(std::bind(&TcpServer::RemoveConnection, this, std::placeholders::_1));
+        if (_enable_inactive_release)
+            conn->EnableInactiveRelease(_timeout); // 启动非活跃超时销毁
+        conn->ConfigAndStartRead();                // 就绪初始化
+        _conns.insert(std::make_pair(_next_id, conn));
+    }
+    void RemoveConnectionInLoop(const ConnectionPtr &conn)
+    {
+        int id = conn->Id();
+        auto it = _conns.find(id);
+        if (it != _conns.end())
+        {
+            _conns.erase(it);
+        }
+    }
+    // 从管理Connection的_conns中移除连接信息
+    void RemoveConnection(const ConnectionPtr &conn)
+    {
+        _baseloop.RunInLoop(std::bind(&TcpServer::RemoveConnectionInLoop, this, conn));
+    }
+
+public:
+    TcpServer(int port) : _port(port),
+                          _next_id(0),
+                          _enable_inactive_release(false),
+                          _acceptor(&_baseloop, port),
+                          _pool(&_baseloop)
+    {
+        _acceptor.SetAcceptCallBack(std::bind(&TcpServer::NewConnection, this, std::placeholders::_1));
+        _acceptor.Listen(); // 将监听套接字挂到baseloop上
+    }
+    void SetThreadCount(int count)
+    {
+        return _pool.SetThreadCount(count);
+    }
+    void SetConnectedCallback(const ConnectedCallback &cb)
+    {
+        _connected_callback = cb;
+    }
+    void SetMessageCallback(const MessageCallback &cb)
+    {
+        _message_callback = cb;
+    }
+    void SetClosedCallback(const ClosedCallback &cb)
+    {
+        _closed_callback = cb;
+    }
+    void SetAnyEventCallback(const AnyEventCallback &cb)
+    {
+        _event_callback = cb;
+    }
+    void EnableInactiveRelease(int timeout)
+    {
+        _timeout = timeout;
+        _enable_inactive_release = true;
+    }
+    // 用于添加一个定时任务
+    void RunAfter(const Functor &task, int delay)
+    {
+        _baseloop.RunInLoop(std::bind(&TcpServer::RunAfterInLoop, this, task, delay));
+    }
+    void Start()
+    {
+        _pool.Create();
+        _baseloop.Start();
+    }
+};
+
 void Channel::Remove()
 {
     _eventloop->RemoveEvents(this);
@@ -1732,3 +1927,12 @@ void TimeWheel::CancelTask(uint64_t id)
 {
     return _loop->RunInLoop(std::bind(&TimeWheel::CancelTimeTaskToLoop, this, id));
 }
+class NetWork
+{
+public:
+    NetWork()
+    {
+        signal(SIGPIPE, SIG_IGN);
+    }
+};
+static NetWork nw;
