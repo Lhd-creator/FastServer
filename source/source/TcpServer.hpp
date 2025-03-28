@@ -16,7 +16,7 @@ private:
     bool _enable_inactive_release; // 是否启动了⾮活跃连接超时销毁的判断标志
     EventLoop _baseloop;           // 这是主线程的EventLoop对象，负责监听事件的处理
     Acceptor _acceptor;            // 这是监听套接字的管理对象
-    LoopThreadPool _pool;          // 这是从属EventLoop线程池
+    LoopThreadPool _pools;          // 这是从属EventLoop线程池
     // 保存管理所有连接对应的shared_ptr对象
     std::unordered_map<uint64_t, ConnectionPtr> _conns;
     using ConnectedCallback = std::function<void(const ConnectionPtr &)>;
@@ -30,6 +30,7 @@ private:
     AnyEventCallback _event_callback;
 
 private:
+    //设置超时任务
     void RunAfterInLoop(const Functor &task, int delay)
     {
         _next_id++;
@@ -38,8 +39,9 @@ private:
     // 为新连接构造⼀个Connection进⾏管理
     void NewConnection(int fd)
     {
+        LOG(DEBUG,"监听器触发可读回调函数创建NewConnection!\n");
         _next_id++;
-        ConnectionPtr conn(new Connection(_next_id, fd, _pool.Dispatch()));
+        ConnectionPtr conn(new Connection(_next_id, fd, _pools.Dispatch()));
         conn->SetMessageCallback(_message_callback);
         conn->SetClosedCallback(_closed_callback);
         conn->SetConnectedCallback(_connected_callback);
@@ -48,6 +50,7 @@ private:
         // 启动⾮活跃超时销毁
         if (_enable_inactive_release)
         {
+            LOG(DEBUG,"Connection设置非活跃连接完毕! 连接id: %d,超时时间: %d\n",_next_id,_timeout);
             conn->EnableInactiveRelease(_timeout);
         }
         conn->Established(); // 就绪初始化
@@ -73,7 +76,7 @@ public:
                           _next_id(0),
                           _enable_inactive_release(false),
                           _acceptor(&_baseloop, port),
-                          _pool(&_baseloop)
+                          _pools(&_baseloop)
     {
         _acceptor.SetAcceptCallback(std::bind(&TcpServer::NewConnection,
                                               this, std::placeholders::_1));
@@ -81,7 +84,7 @@ public:
     }
     void SetThreadCount(int count)
     {
-        return _pool.SetThreadNums(count);
+        return _pools.SetThreadNums(count);
     }
     void SetConnectedCallback(const ConnectedCallback &cb)
     {
@@ -99,6 +102,7 @@ public:
     {
         _event_callback = cb;
     }
+    //开启非活跃连接销毁
     void EnableInactiveRelease(int timeout)
     {
         _timeout = timeout;
@@ -112,7 +116,7 @@ public:
     }
     void Start()
     {
-        _pool.Init();
+        _pools.Init();
         LOG(DEBUG, "线程池初始化完毕!\n");
         _baseloop.Start();
     }
