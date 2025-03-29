@@ -8,6 +8,7 @@
 #include <ctime>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <cstdarg>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 #include "Buffer.hpp"
 #include "Log.hpp"
+#include "TcpServer.hpp"
 namespace HttpLib
 {
 #define SPACE ' '
@@ -333,7 +335,7 @@ namespace HttpLib
             int n = ::stat(filename.c_str(), &st);
             if (n < 0)
             {
-                LOG(ERROR, "LOG(ERROR,%s文件不存在!\n", filename.c_str());
+                LOG(DEBUG, "LOG(ERROR,%s文件不存在!\n", filename.c_str());
                 return false;
             }
             return S_ISDIR(st.st_mode);
@@ -362,13 +364,16 @@ namespace HttpLib
                 {
                     count--;
                     if (count < 0)
-                        return false;
+                    {
+                         return false;
+                    }
                 }
                 else
                 {
                     ++count;
                 }
             }
+            LOG(DEBUG,"path: %s 合法!\n",url.c_str());
             return true;
         }
     };
@@ -459,7 +464,9 @@ namespace HttpLib
         {
             std::string res = GetHeader("Connection");
             if (res == "keep-alive" || res == "Keep-Alive")
+            {
                 return true;
+            }
             return false;
         }
         // 重置请求字段
@@ -684,8 +691,10 @@ namespace HttpLib
             return true;
         }
         // 解析Http请求行
-        bool ParseHttpHeader(const std::string &line)
+        bool ParseHttpHeader(std::string &line)
         {
+            if(line.back() == '\n') line.pop_back();
+            if(line.back() == '\r') line.pop_back();
             auto pos = line.find(": ");
             if (pos == std::string::npos)
             {
@@ -697,7 +706,7 @@ namespace HttpLib
             }
             std::string key = line.substr(0, pos);
             std::string val = line.substr(pos + 2);
-            LOG(DEBUG, "[HTTP-Request]--头部字段:key = %s --val = %\n", key.c_str(), val.c_str());
+            LOG(DEBUG, "[HTTP-Request]--头部字段:key = %s --val = %s\n", key.c_str(), val.c_str());
             _request.SetHeader(key, val);
             _recv_statu = Contxt_Status::RECV_HTTP_BODY;
             return true;
@@ -731,6 +740,16 @@ namespace HttpLib
         }
 
     public:
+        HttpContext() : _http_statu(200), _recv_statu(Contxt_Status::RECV_HTTP_LINE)
+        {
+        }
+        // 重置
+        void Reset()
+        {
+            _http_statu = 200;
+            _recv_statu = Contxt_Status::RECV_HTTP_LINE;
+            _request.ReSet();
+        }
         // 获取解析状态
         Contxt_Status RecvStatu()
         {
@@ -746,7 +765,7 @@ namespace HttpLib
             return _request;
         }
         // 负责转发所有的HTTP解析接口
-        void DispatchParseHttpRequest(Buffer *buff)
+        void DispatchHandleHttpRequest(Buffer *buff)
         {
             switch (_recv_statu)
             {
@@ -760,11 +779,295 @@ namespace HttpLib
             return;
         }
     };
-
+#define DEFAULT_TIMEOUT 10
+    //             [请求--方法] 路由表
+    /*   - -- -- -- -- ---------------
+        | 请求方法    |   函数指针     |
+       |  GET url    |     handler    |
+       |      ...    |     ...        |
+       -------------------------------*/
+    // 对于映射关系：不能直接只使用stirng -- function 可以使用正则表达式！即pattern(string)-- function
     class HttpServer
     {
     private:
+        using Handler_t = std::function<void(const Request &, Respence *)>;
+        using RouteTable_t = std::vector<std::pair<std::regex, Handler_t>>;
+        TcpServer _server;
+        // 路由表
+        RouteTable_t _get_route;
+        RouteTable_t _post_route;
+        RouteTable_t _delete_route;
+        RouteTable_t _put_route;
+        // 静态资源根目录
+        std::string _base_dir;
+
+    private:
+        // 错误页面
+        void ErrorHandler(const Request &req, Respence *rsp)
+        {
+            std::string error_html = R"(<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>错误：未找到处理程序</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #f8f9fa;
+            color: #343a40;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+        }
+        .error-container {
+            text-align: center;
+            padding: 20px;
+            border: 1px solid #e3e6f0;
+            border-radius: 8px;
+            background-color: #ffffff;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+        }
+        h1 {
+            color: #dc3545;
+        }
+        p {
+            font-size: 16px;
+        }
+        a {
+            color: #007bff;
+            text-decoration: none;
+        }
+        a:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+<body>
+    <div class="error-container">
+        <h1>404 - 未找到处理程序</h1>
+        <p>服务器未找到请求资源的处理程序。</p>
+        <p>可能的原因：</p>
+        <ul>
+            <li>请求的 URL 不正确。</li>
+            <li>服务器不支持请求的 HTTP 方法。</li>
+            <li>服务器未定义该资源或路由。</li>
+        </ul>
+    </div>
+</body>
+</html>)";
+            rsp->SetConntent(error_html, "text/html");
+        }
+        // 判断是否是静态资源请求
+        bool IsStaticFileRequst(const Request &req)
+        {
+            if (_base_dir.size() == 0)
+            {
+                LOG(ERROR, "静态资源根目录未设置!\n");
+                return false;
+            }
+            if (req._method != "GET" && req._method != "HEAD")
+            {
+                return false;
+            }
+            if (!Util::IsValidUrl(req._url))
+            {
+                LOG(DEBUG, "本次请求的url不存在!\n");
+                return false;
+            }
+            std::string url = _base_dir + req._url;
+            if (req._url.back() == '/')
+            {
+                // 给一个登陆界面
+                url += "index.html";
+            }
+            if(!Util::IsNormalFile(url))
+            {
+                return false;
+            }
+            return true;
+        }
+        // 处理静态资源请求
+        void HandlerStaticRequest(const Request &req, Respence *rsp)
+        {
+            // 此时已经是有效的了
+            std::string path = _base_dir + req._url;
+            if (req._url.back() == '/')
+            {
+                // 给一个登陆界面
+                path += "index.html";
+            }
+            if (!Util::ReadFile(path, &(rsp->_body)))
+            {
+                return;
+            }
+            // 添加后缀
+            std::string mime = Util::GetMimeExt(path);
+            rsp->SetHeader("Content-Type", mime);
+        }
+        void Dispatch(Request &req, Respence *rsp, RouteTable_t table)
+        {
+            // 遍历table即可
+            for (auto &iter : table)
+            {
+                std::regex rgx = iter.first;
+                const Handler_t handler = iter.second;
+                if (!std::regex_match(req._url, req._matches, rgx))
+                {
+                    continue;
+                }
+                return handler(req, rsp);
+            }
+            rsp->_status = 404;
+            return;
+        }
+        // 路由转发
+        void Route(Request &req, Respence *rsp)
+        {
+            // 先判断是否是请求静态资源
+            if (IsStaticFileRequst(req))
+            {
+                return HandlerStaticRequest(req, rsp);
+            }
+            // 判断method
+            if (req._method == "GET" || req._method == "HEAD")
+            {
+                return Dispatch(req, rsp, _get_route);
+            }
+            else if (req._method == "POST")
+            {
+                return Dispatch(req, rsp, _post_route);
+            }
+            else if (req._method == "DELETE")
+            {
+                return Dispatch(req, rsp, _delete_route);
+            }
+            else if (req._method == "PUT")
+            {
+                return Dispatch(req, rsp, _put_route);
+            }
+            // 如果都不是，则返回404
+            rsp->_status = 405;
+            return;
+        }
+
+        void OnConnected(const ConnectionPtr &conn)
+        {
+            conn->SetContext(HttpContext());
+            LOG(DEBUG, "new connection : %p\n", conn.get());
+        }
+        // 构建响应并发回
+        void BuildRespence(const ConnectionPtr &conn, Request &req, Respence &rsp)
+        {
+            // 先填充头部
+            // 判断是否是长连接
+            if (req.IsKeepConnection())
+            {
+                LOG(DEBUG,"Connection是长连接!\n");
+                rsp.SetHeader("Connection", "keep-alive");
+            }
+            else
+            {
+                LOG(DEBUG,"Connection是短连接!\n");
+                rsp.SetHeader("Connection", "close");
+            }
+            // 填充正文长度信息
+            rsp.SetHeader("Content-Length", std::to_string(rsp._body.size()));
+            if (rsp._body.size() == 0 && rsp.HasHeader("Content-Type").first == false)
+            {
+                rsp.SetHeader("Content-Type", "application/octet-stream");
+            }
+            // 是否重定向
+            if (rsp._redirect_flag == true)
+            {
+                rsp.SetHeader("Location", rsp._redirect_url);
+            }
+            std::stringstream ss;
+            // 先组织请求行
+            ss << req._version << " " << std::to_string(rsp._status) << " " << Util::GetStatusDesc(rsp._status) << "\r\n";
+            // 2.添加头部
+            for (auto &head : rsp._headers)
+            {
+                ss << head.first << ": " << head.second << "\r\n";
+            }
+            ss << "\r\n";
+            ss << rsp._body;
+            conn->Send(ss.str().c_str(), ss.str().size());
+        }
+        // 缓冲区数据解析+处理
+        void OnMessage(const ConnectionPtr &conn, Buffer *buff)
+        {
+            while (buff->ReadAbleSize() > 0)
+            {
+                HttpContext *context = conn->Context()->get<HttpContext>();
+                context->DispatchHandleHttpRequest(buff);
+                // 获取Request和Respence
+                Request req = context->GetRequest();
+                Respence rsp(context->RespStatuCode());
+                if (rsp._status >= 400)
+                {
+                    ErrorHandler(req, &rsp);
+                    // 构建Respence发回浏览器
+                    BuildRespence(conn, req, rsp);
+                    context->Reset();
+                    // 清空缓冲区
+                    buff->MoveReadOffset(buff->ReadAbleSize());
+                    conn->Shutdown();
+                }
+                if (context->RecvStatu() != Contxt_Status::RECV_HTTP_OVER)
+                {
+                    break;
+                }
+                Route(req, &rsp);
+                BuildRespence(conn, req, rsp);
+                if (!req.IsKeepConnection())
+                {
+                     conn->Shutdown();
+                }
+            }
+        }
+
+    public:
+        HttpServer(uint16_t port,int timeout = DEFAULT_TIMEOUT) : _server(port)
+        {
+            _server.EnableInactiveRelease(timeout);
+            _server.SetConnectedCallback(std::bind(&HttpServer::OnConnected,this,std::placeholders::_1));
+            _server.SetMessageCallback(std::bind(&HttpServer::OnMessage,this,std::placeholders::_1,std::placeholders::_2));
+        }
+        void SetBaseDir(const std::string path)
+        {
+            _base_dir = path;
+        }
+        void Get(const std::string pattern, Handler_t handler)
+        {
+            return _get_route.push_back(std::make_pair(std::regex(pattern), handler));
+        }
+        void Post(const std::string pattern, Handler_t handler)
+        {
+            return _post_route.push_back(std::make_pair(std::regex(pattern), handler));
+        }
+        void Delete(const std::string pattern, Handler_t handler)
+        {
+            return _delete_route.push_back(std::make_pair(std::regex(pattern), handler));
+        }
+        void Put(const std::string pattern, Handler_t handler)
+        {
+            return _put_route.push_back(std::make_pair(std::regex(pattern), handler));
+        }
+        void EnableNoActiveConnectDestroy(int timeout)
+        {
+            _server.EnableInactiveRelease(timeout);
+        }
+        void SetThreadCount(int count)
+        {
+            _server.SetThreadCount(count);
+        }
+        void Listen()
+        {
+            _server.Start();
+        }
     };
 
 }
-
