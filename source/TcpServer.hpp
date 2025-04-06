@@ -40,6 +40,7 @@ private:
     void NewConnection(int fd)
     {
         LOG(DEBUG,"监听器触发可读回调函数创建NewConnection!\n");
+        // sleep(1000);
         _next_id++;
         ConnectionPtr conn(new Connection(_next_id, fd, _pools.Dispatch()));
         conn->SetMessageCallback(_message_callback);

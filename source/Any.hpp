@@ -27,11 +27,18 @@ private:
     holder *_content;
 
 public:
-    Any() : _content(NULL) {}
+    Any() : _content(NULL)
+    {
+    }
     template <class T>
-    Any(const T &val) : _content(new placeholder<T>(val)) {}
-    Any(const Any &other) : _content(other._content ? other._content->clone() : NULL) {}
-    ~Any() { delete _content; }
+    Any(const T &val)
+        : _content(new placeholder<T>(val)) {}
+    Any(const Any &other)
+        : _content(other._content ? other._content->clone() : NULL) {}
+    ~Any()
+    {
+        delete _content;
+    }
 
     Any &swap(Any &other)
     {

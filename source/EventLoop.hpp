@@ -91,7 +91,6 @@ public:
         // 启动eventfd的读事件监控
         _event_channel->OpenReadEventMonitoring();
     }
-    // 三步⾛--事件监控-》就绪事件处理-》执⾏任务
     void Start()
     {
         while (true)

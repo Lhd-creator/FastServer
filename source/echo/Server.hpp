@@ -24,7 +24,7 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <netinet/in.h>a
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -32,7 +32,7 @@
 #include <unordered_map>
 #include <sys/timerfd.h>
 #include <sys/eventfd.h>
-#include "Any.hpp"
+#include "../Any.hpp"
 /*-----------------------------------------------------------------------------*/
 // 日志
 // 日志等级和打印模式
@@ -771,7 +771,7 @@ private:
         int n = ::epoll_ctl(_epfd, op, fd, &event);
         if (n < 0)
         {
-            LOG(ERROR, "修改epoll异常!");
+            LOG(ERROR, "修改epoll异常!\n");
             return;
         }
         return;
@@ -1164,6 +1164,7 @@ public:
     // ⽤于判断当前线程是否是EventLoop对应的线程；
     bool IsInLoop()
     {
+        // 注意！！线程池分配的eventLoop并不一定是一一对应的，有可能其他线程分配不对应的eventloop对象！！
         return (_thread_id == std::this_thread::get_id());
     }
     void AssertInLoop()
@@ -1177,6 +1178,7 @@ public:
         {
             return cb();
         }
+        // LOG(DEBUG,"当前线程id = %u,压入队列的线程id:%u\n",_thread_id,std::this_thread::get_id());
         return QueueInLoop(cb);
     }
     // 将操作压⼊任务池
@@ -1320,7 +1322,7 @@ public:
     {
         if (_thread_nums == 0)
         {
-             return _base_loop;
+            return _base_loop;
         }
         _index = (_index + 1) % _thread_nums;
         LOG(DEBUG, "分配的eventLoop为: %p,_index = %d\n", _loops[_index], _index);
@@ -1530,6 +1532,11 @@ public:
           _channel(loop, sockfd),
           _loop(loop)
     {
+        _channel.SetCloseCallback(std::bind(&Connection::HandleClose, this));
+        _channel.SetEventCallback(std::bind(&Connection::HandleEvent, this));
+        _channel.SetReadCallback(std::bind(&Connection::HandlerRead, this));
+        _channel.SetWriteCallback(std::bind(&Connection::HandlerWrite, this));
+        _channel.SetErrorCallback(std::bind(&Connection::HandleError, this));
     }
     ~Connection() {}
 

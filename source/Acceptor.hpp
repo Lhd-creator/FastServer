@@ -31,13 +31,11 @@ private:
     int CreateServer(int port)
     {
         bool ret = _socket.CreateServer(port);
+        assert(ret != false);
         return _socket.SockFd();
     }
 
 public:
-    /*不能将启动读事件监控，放到构造函数中，必须在设置回调函数后，再去启动*/
-    /*否则有可能造成启动监控后，⽴即有事件，处理的时候，回调函数还没设置：新连接得不
-   到处理，且资源泄漏*/
     Acceptor(EventLoop *loop, uint16_t port) : _socket(CreateServer(port)),
                                                _loop(loop),
                                                _channel(loop, _socket.SockFd())

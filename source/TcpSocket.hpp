@@ -20,7 +20,8 @@ private:
     void SetFdNoBlock(int fd)
     {
         // 先获取描述符状态
-        int flag = ::fcntl(fd, F_GETFL);
+        // int flag = ::fcntl(fd, F_GETFL);
+        int flag = ::fcntl(fd, F_GETFL,0);//修改
         // 设置非阻塞
         ::fcntl(fd, F_SETFL, flag | O_NONBLOCK);
     }
@@ -33,10 +34,10 @@ private:
         peer.sin_port = ::htons(port);
         if (::bind(_sockfd, (struct sockaddr *)&peer, sizeof(peer)) < 0)
         {
-            LOG(FATAL, "bind error!\n");
+            LOG(FATAL, "绑定ip和端口失败!\n");
             return false;
         }
-        LOG(DEBUG, "bind success!\n");
+        LOG(DEBUG, "绑定ip和端口完毕!\n");
         return true;
     }
     // ip地址复用
@@ -46,7 +47,7 @@ private:
         ::setsockopt(_sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
         opt = 1;
         ::setsockopt(_sockfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(int));
-        LOG(DEBUG, "设置tcp套接字非阻塞完毕!\n");
+        LOG(DEBUG, "设置地址复用完毕!\n");
     }
     bool ListenSocket(int block = MAX_LISTEN_BACKLOG)
     {
@@ -66,14 +67,14 @@ public:
     }
     TcpSocket(int sockfd) : _sockfd(sockfd)
     {
-        SetFdNoBlock(_sockfd);
+        // SetFdNoBlock(_sockfd);//修改第二处
     }
     ~TcpSocket()
     {
-        if (_sockfd > 0)
-        {
-            ::close(_sockfd);
-        }
+        // if (_sockfd > 0)
+        // {
+        //     ::close(_sockfd);
+        // }//第三处
     }
     int SockFd()
     {
@@ -113,10 +114,11 @@ public:
     }
     void Close()
     {
-        if (_sockfd > 0)
+        if (_sockfd != -1)
         {
             ::close(_sockfd);
             LOG(DEBUG, "套接字已关闭,fd = %d\n", _sockfd);
+            _sockfd = -1;
         }
     }
     bool CreateServer(uint16_t port, bool block_enable = false, int backlog = MAX_LISTEN_BACKLOG)
@@ -125,6 +127,8 @@ public:
         {
             return false;
         }
+        // 设置ip+端口地址复用
+        RetryAddress();
         if (block_enable)
         {
             // 如果上层设置了开启标记位就设置为非阻塞
@@ -138,8 +142,6 @@ public:
         {
             return false;
         }
-        // 设置ip+端口地址复用
-        RetryAddress();
         LOG(DEBUG, "Tcp套接字初始化完毕!\n");
         return true;
     }
@@ -155,8 +157,8 @@ public:
     }
     ssize_t Send(const void *in, size_t len)
     {
-        if (len == 0)
-            return 0;
+        // if (len == 0)
+        //     return 0;//修改一处
         ssize_t n = ::send(_sockfd, in, len, MSG_DONTWAIT);
         if (n < 0)
         {
@@ -173,7 +175,7 @@ public:
     ssize_t Recv(void *in, size_t len)
     {
         ssize_t n = ::recv(_sockfd, in, len, MSG_DONTWAIT);
-        if (n < 0)
+        if (n <= 0)  // 这个地方是非阻塞读取的，返回值的n是会<=0的，具体是读取错误还是没有数据，是根据标记位判断的
         {
             if (errno == EINTR || errno == EAGAIN)
             {

@@ -79,7 +79,8 @@ private:
             if (_statu == DISCONNECTING)
             {
                 // 释放连接
-                return Release();
+                // printf("handlerwrite写入结束，压入释放操作\n");
+                return Release(); // 这是第一次压入
             }
         }
         return;
@@ -102,7 +103,10 @@ private:
     {
         _enable_no_active_release = false;
         if (_loop->HasTimer(_con_id))
+        {
             _loop->TimerCancel(_con_id);
+        }
+            
     }
     void HandleEvent()
     {
@@ -139,12 +143,15 @@ private:
         {
             _connected_cb(shared_from_this());
         }
+        LOG(DEBUG,"Connection初始化完毕!,id = %d\n",_con_id);
     }
 
     void SendInLoop(Buffer &buf)
     {
         if (_statu == DISCONNECTED)
+        {
             return;
+        }
         _send_buffer.WriteBufferAndPush(buf);
         if (!_channel.WritEnable())
         {
@@ -154,19 +161,34 @@ private:
     void ReleaseInLoop()
     {
         _statu = DISCONNECTED;
-        _channel.CloseAllEventMonitoring();
+        _channel.Remove();
         _socket.Close();
-        CancelTaskInLoop();
+        if(_loop->HasTimer(_con_id))
+        {
+            CancelTaskInLoop();
+        }
+
         if (_user_close_cb)
+        {
             _user_close_cb(shared_from_this());
+        }
+
         if (_server_close_cb)
+        {
             _server_close_cb(shared_from_this());
+        }
     }
     void ShutdownInLoop()
     {
+        LOG(DEBUG,"开始调用ShutdownInLoop函数关闭连接!,fd = %d\n",_sockfd);
         _statu = DISCONNECTING;
         if (_recv_buffer.ReadAbleSize() > 0)
-            _read_cb(shared_from_this(), &_recv_buffer);
+        {
+            if(_read_cb)
+            {
+                _read_cb(shared_from_this(), &_recv_buffer);
+            }
+        }
 
         if (_send_buffer.ReadAbleSize() > 0)
         {
@@ -205,8 +227,16 @@ public:
           _channel(loop, sockfd),
           _loop(loop)
     {
+             _channel.SetCloseCallback(std::bind(&Connection::HandleClose,this));
+            _channel.SetEventCallback(std::bind(&Connection::HandleEvent, this));
+            _channel.SetReadCallback(std::bind(&Connection::HandlerRead, this));
+            _channel.SetWriteCallback(std::bind(&Connection::HandlerWrite, this));
+            _channel.SetErrorCallback(std::bind(&Connection::HandleError, this));
     }
-    ~Connection() {}
+    ~Connection() 
+    {
+        LOG(DEBUG,"CLOSE CONNECTION:%u\n",this);
+    }
 
     int Fd()
     {
@@ -228,7 +258,7 @@ public:
         _context = context;
     }
     // 获取上下⽂，返回的是指针
-    Any *GetContext()
+    Any *Context()
     {
         return &_context;
     }

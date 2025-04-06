@@ -85,13 +85,13 @@ public:
     // 关闭读事件监控
     void CloseReadEventMonitoring()
     {
-        _events &= ~EPOLLIN;
+        _events &= (~EPOLLIN);
         Update();
     }
     // 关闭写事件监控
     void CloseWriteEventMonitoring()
     {
-        _events &= ~EPOLLOUT;
+        _events &= (~EPOLLOUT);
         Update();
     }
     // 关闭所有事件监控
@@ -103,6 +103,7 @@ public:
     // 事件处理，⼀旦连接触发了事件，就调⽤这个函数，根据回调的设置来处理
     void HandleEvent()
     {
+       
         if ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI))
         {
             // 都看作读事件就绪!调用读回调函数处理
@@ -143,4 +144,6 @@ public:
             _event_callback();
         }
     }
+
+    
 };
