@@ -1,39 +1,58 @@
-# 仿mudo并发服务器
-
-#### 介绍
-{**以下是 Gitee 平台说明，您可以替换此简介**
-Gitee 是 OSCHINA 推出的基于 Git 的代码托管平台（同时支持 SVN）。专为开发者提供稳定、高效、安全的云端软件开发协作平台
-无论是个人、团队、或是企业，都能够用 Gitee 实现代码托管、项目管理、协作开发。企业项目请看 [https://gitee.com/enterprises](https://gitee.com/enterprises)}
-
-#### 软件架构
-软件架构说明
 
 
-#### 安装教程
+仿muduo并发服务器
+==
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+介绍
+--
+这是一个仿照muduo网络库设计开发的并发服务器框架，适用于Linux环境下的高性能网络编程场景。项目采用C++语言，基于事件驱动模型实现，包含定时器管理、连接控制、HTTP服务等核心功能模块。
 
-#### 使用说明
+软件架构
+--
+项目采用经典的Reactor模式架构，主要组件包括：
+- EventLoop：事件循环核心
+- Poller：I/O多路复用抽象
+- Channel：通道管理
+- TcpServer：TCP服务器基类
+- Connection：连接管理
+- TimerWheel：定时器管理
+- Http：HTTP协议支持模块
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+安装教程
+--
+1. 确保已安装C++11及以上版本
+2. 安装依赖库：`sudo apt-get install libevent-dev`
+3. 克隆仓库：`git clone https://gitee.com/liuhaodon/mimic-mud-concurrent-server`
+4. 进入项目目录：`cd mimic-mud-concurrent-server`
+5. 编译项目：`make`
 
-#### 参与贡献
+使用说明
+--
+### 启动HTTP服务器
+1. 进入HTTP示例目录：`cd source/Http/server`
+2. 运行服务器：`./server`
+3. 访问测试页面：`http://localhost`
 
-1.  Fork 本仓库
-2.  新建 Feat_xxx 分支
-3.  提交代码
-4.  新建 Pull Request
+### 启动Echo服务器
+1. 进入Echo示例目录：`cd source/echo`
+2. 运行服务器：`./Server`
+3. 使用客户端连接测试：`./Client`
 
+### 定时器测试
+运行定时器示例：`cd source/example/Timer && ./TimewheelTest`
 
-#### 特技
+参与贡献
+--
+欢迎贡献代码和报告问题，请遵循以下步骤：
+1. Fork仓库
+2. 创建特性分支
+3. 提交代码改动
+4. 创建Pull Request
 
-1.  使用 Readme\_XXX.md 来支持不同的语言，例如 Readme\_en.md, Readme\_zh.md
-2.  Gitee 官方博客 [blog.gitee.com](https://blog.gitee.com)
-3.  你可以 [https://gitee.com/explore](https://gitee.com/explore) 这个地址来了解 Gitee 上的优秀开源项目
-4.  [GVP](https://gitee.com/gvp) 全称是 Gitee 最有价值开源项目，是综合评定出的优秀开源项目
-5.  Gitee 官方提供的使用手册 [https://gitee.com/help](https://gitee.com/help)
-6.  Gitee 封面人物是一档用来展示 Gitee 会员风采的栏目 [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+特技
+--
+- 基于epoll的高性能I/O处理
+- 灵活的定时器管理机制
+- 模块化设计便于扩展
+- 支持HTTP协议处理
+- 线程池优化并发性能
